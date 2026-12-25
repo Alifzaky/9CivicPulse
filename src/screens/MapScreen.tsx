@@ -1,465 +1,521 @@
-
-import React, {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-} from 'react';
-
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
-  useWindowDimensions,
 } from 'react-native';
-
-import MapView, {
-  Circle,
-  PROVIDER_GOOGLE,
-} from 'react-native-maps';
-
+import MapView, { Circle } from 'react-native-maps';
 import { SafeAreaView } from 'react-native-safe-area-context';
-
+import { useNavigation } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { Ionicons } from '@expo/vector-icons';
+import { CategoryChip } from '../components/CategoryChip';
+import { OfflineBanner } from '../components/OfflineBanner';
+import { ReportDetailSheet } from '../components/ReportDetailSheet';
 import { ReportMarker } from '../components/ReportMarker';
-import { MOCK_REPORTS } from '../data/mockReports';
+import { DEFAULT_MALANG_CENTER } from '../data/mockReports';
+import { useAppTheme } from '../hooks/useAppTheme';
+import { useGeofencing } from '../hooks/useGeofencing';
 import { useLocationTracking } from '../hooks/useLocationTracking';
-import { useCivicStore } from '../store/useCivicStore';
-
-import type { CivicReport } from '../types';
-
+import { useReportSearch } from '../hooks/useReportSearch';
+import type { RootStackParamList } from '../navigation/RootNavigator';
+import { confirmReportOnServer } from '../services/reportService';
+import { useAuthStore } from '../store/useAuthStore';
+import { useReportStore } from '../store/useReportStore';
+import { radii, spacing } from '../theme/tokens';
+import type { Report, ReportCategory } from '../types/report';
 import {
   formatDistance,
   haversineDistance,
-} from '../utils/haversine';
+  normalizeCoordinates,
+  normalizePositiveNumber,
+} from '../utils/spatial';
 
-interface MapScreenProps {
-  onCreateReport: () => void;
-}
+const CATEGORY_OPTIONS: ReportCategory[] = [
+  'jalan_rusak',
+  'lampu_jalan',
+  'banjir',
+  'fasilitas_umum',
+];
 
-const DEFAULT_REGION = {
-  latitude: -7.2575,
-  longitude: 112.7521,
-  latitudeDelta: 0.035,
-  longitudeDelta: 0.035,
-};
-
-export default function MapScreen({
-  onCreateReport,
-}: MapScreenProps) {
-  const { width, height } = useWindowDimensions();
-
-  const isLandscape = width > height;
+export function MapScreen() {
+  const { isDark, colors, categoryMeta } = useAppTheme();
+  const navigation =
+    useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+  const mapRef = useRef<MapView | null>(null);
+  const [showZones, setShowZones] = useState(true);
+  const [dismissedGeofence, setDismissedGeofence] = useState(false);
 
   const {
     location,
     accuracy,
-    status,
-    errorMessage,
+    isTracking,
+    error: gpsError,
     startTracking,
+    stopTracking,
   } = useLocationTracking();
 
-  // Precision selectors Zustand.
-  const reports = useCivicStore((state) => state.reports);
-  const selectedReportId = useCivicStore(
-    (state) => state.selectedReportId,
+  const filteredReports = useReportSearch(location);
+  const validReports = filteredReports.filter((report) =>
+    normalizeCoordinates(report.latitude, report.longitude)
   );
+  const { primaryAlert } = useGeofencing(location);
 
-  const setReports = useCivicStore(
-    (state) => state.setReports,
-  );
+  const hazardZones = useReportStore((s) => s.hazardZones);
+  const selectedReportId = useReportStore((s) => s.selectedReportId);
+  const selectReport = useReportStore((s) => s.selectReport);
+  const isOffline = useReportStore((s) => s.isOffline);
+  const filter = useReportStore((s) => s.filter);
+  const setFilter = useReportStore((s) => s.setFilter);
+  const confirmedReportIds = useReportStore((s) => s.confirmedReportIds);
+  const markConfirmed = useReportStore((s) => s.markConfirmed);
+  const user = useAuthStore((s) => s.user);
 
-  const selectReport = useCivicStore(
-    (state) => state.selectReport,
-  );
-
-  const [mapReady, setMapReady] = useState(false);
-
-  // Inisialisasi laporan.
-  useEffect(() => {
-    setReports(MOCK_REPORTS);
-  }, [setReports]);
-
-  // Mengambil laporan yang sedang dipilih.
   const selectedReport = useMemo(
-    () =>
-      reports.find(
-        (report) => report.id === selectedReportId,
-      ) ?? null,
-    [reports, selectedReportId],
+    () => validReports.find((r) => r.id === selectedReportId) ?? null,
+    [validReports, selectedReportId]
   );
 
-  // Menghitung jarak pengguna ke laporan.
-  const distanceLabel = useMemo(() => {
-    if (!location || !selectedReport) {
-      return null;
-    }
-
-    const meters = haversineDistance(location, {
-      latitude: selectedReport.latitude,
-      longitude: selectedReport.longitude,
-    });
-
-    return formatDistance(meters);
+  const selectedDistance = useMemo(() => {
+    if (!selectedReport || !location) return null;
+    return haversineDistance(
+      location.latitude,
+      location.longitude,
+      selectedReport.latitude,
+      selectedReport.longitude
+    );
   }, [location, selectedReport]);
 
-  // Callback marker.
-  const handleMarkerPress = useCallback(
-    (report: CivicReport) => {
-      selectReport(report.id);
+  const handleToggleGps = useCallback(async () => {
+    if (isTracking) {
+      stopTracking();
+      return;
+    }
+    const ok = await startTracking();
+    const coordinate = location
+      ? normalizeCoordinates(location.latitude, location.longitude)
+      : null;
+    if (ok && coordinate && mapRef.current) {
+      mapRef.current.animateToRegion(
+        {
+          ...coordinate,
+          latitudeDelta: 0.015,
+          longitudeDelta: 0.015,
+        },
+        500
+      );
+    }
+  }, [isTracking, location, startTracking, stopTracking]);
+
+  const handleFocusMap = useCallback(
+    (report: Report) => {
+      const coordinate = normalizeCoordinates(report.latitude, report.longitude);
+      if (!coordinate) return;
+
+      selectReport(null);
+      mapRef.current?.animateToRegion(
+        {
+          ...coordinate,
+          latitudeDelta: 0.012,
+          longitudeDelta: 0.012,
+        },
+        450
+      );
     },
-    [selectReport],
+    [selectReport]
   );
 
-  // Wilayah awal peta.
-  const initialRegion = location
-    ? {
-        ...location,
-        latitudeDelta: 0.012,
-        longitudeDelta: 0.012,
+  const handleConfirmReport = useCallback(
+    async (report: Report) => {
+      markConfirmed(report.id);
+      if (user && !user.is_demo) {
+        try {
+          await confirmReportOnServer(report.id, user.id);
+        } catch {
+          // Pertahankan konfirmasi lokal jika offline
+        }
       }
-    : DEFAULT_REGION;
+    },
+    [markConfirmed, user]
+  );
 
   return (
-    <SafeAreaView style={styles.safeArea}>
-      {/* HEADER */}
-      <View style={styles.header}>
-        <View>
-          <Text style={styles.eyebrow}>
-            CIVIC PULSE
-          </Text>
-
-          <Text style={styles.heading}>
-            Peta Laporan Warga
-          </Text>
-        </View>
-
-        <View style={styles.countBadge}>
-          <Text style={styles.countText}>
-            {reports.length} laporan
-          </Text>
-        </View>
-      </View>
-
-      {/* INTERACTIVE MAP */}
-      <View
-        style={[
-          styles.mapContainer,
-          isLandscape && styles.mapLandscape,
-        ]}
+    <View
+      style={[styles.container, { backgroundColor: colors.backgroundPrimary }]}
+    >
+      <MapView
+        ref={mapRef}
+        style={styles.map}
+        initialRegion={DEFAULT_MALANG_CENTER}
+        userInterfaceStyle={isDark ? 'dark' : 'light'}
+        showsUserLocation={isTracking}
+        showsMyLocationButton={false}
       >
-        <MapView
-          style={StyleSheet.absoluteFill}
-          provider={PROVIDER_GOOGLE}
-          initialRegion={initialRegion}
-          showsUserLocation
-          showsMyLocationButton
-          onMapReady={() => setMapReady(true)}
-          mapType="standard"
+        {showZones &&
+          hazardZones.map((zone) => {
+            const center = normalizeCoordinates(zone.latitude, zone.longitude);
+            const radius = normalizePositiveNumber(zone.radius_meters);
+            if (!center || radius === null) return null;
+
+            return (
+              <Circle
+                key={zone.id}
+                center={center}
+                radius={radius}
+                strokeWidth={2}
+                strokeColor="rgba(239, 68, 68, 0.85)"
+                fillColor="rgba(239, 68, 68, 0.16)"
+              />
+            );
+          })}
+
+        {validReports.map((report) => (
+          <ReportMarker
+            key={report.id}
+            report={report}
+            selected={report.id === selectedReportId}
+            onPress={selectReport}
+          />
+        ))}
+      </MapView>
+
+      <SafeAreaView style={styles.topOverlay} pointerEvents="box-none">
+        <View style={styles.brandRow}>
+          <View
+            style={[
+              styles.brandLeft,
+              {
+                backgroundColor: colors.overlayBg,
+                borderColor: colors.border,
+              },
+            ]}
+          >
+            <Ionicons name="pulse" size={19} color={colors.brandPrimary} />
+            <Text style={[styles.brandTitle, { color: colors.textPrimary }]}>
+              Civic Pulse
+            </Text>
+          </View>
+          <View
+            style={[
+              styles.cityPill,
+              {
+                backgroundColor: colors.overlayBg,
+                borderColor: colors.border,
+              },
+            ]}
+          >
+            <Ionicons name="location" size={13} color={colors.brandPrimary} />
+            <Text style={[styles.cityText, { color: colors.textBody }]}>
+              Malang, ID
+            </Text>
+          </View>
+        </View>
+
+        <View
+          style={[
+            styles.searchBar,
+            {
+              backgroundColor: colors.surfaceCard,
+              borderColor: colors.border,
+            },
+          ]}
         >
-          {reports.map((report) => (
-            <ReportMarker
-              key={report.id}
-              report={report}
-              onPress={handleMarkerPress}
+          <Ionicons name="search" size={18} color={colors.textSecondary} />
+          <TextInput
+            value={filter.query}
+            onChangeText={(text) => setFilter({ query: text })}
+            placeholder="Cari jalan atau laporan..."
+            placeholderTextColor={colors.textSecondary}
+            style={[styles.searchInput, { color: colors.textPrimary }]}
+          />
+          {filter.query.length > 0 && (
+            <Pressable
+              onPress={() => setFilter({ query: '' })}
+              accessibilityLabel="Hapus pencarian"
+              style={styles.clearBtn}
+            >
+              <Ionicons name="close" size={16} color={colors.textSecondary} />
+            </Pressable>
+          )}
+        </View>
+
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.chipsRow}
+        >
+          <CategoryChip
+            label="Semua"
+            showGridIcon
+            selected={filter.category === 'semua'}
+            onPress={() => setFilter({ category: 'semua' })}
+          />
+          {CATEGORY_OPTIONS.map((cat) => (
+            <CategoryChip
+              key={cat}
+              label={categoryMeta[cat].shortLabel}
+              dotColor={categoryMeta[cat].color}
+              selected={filter.category === cat}
+              onPress={() => setFilter({ category: cat })}
             />
           ))}
+        </ScrollView>
 
-          {location && (
-            <Circle
-              center={location}
-              radius={Math.max(accuracy ?? 20, 10)}
-              strokeColor="rgba(37, 99, 235, 0.65)"
-              fillColor="rgba(37, 99, 235, 0.12)"
+        <View style={styles.statusPills}>
+          <Pressable
+            onPress={handleToggleGps}
+            style={[
+              styles.gpsPill,
+              {
+                backgroundColor: colors.overlayBg,
+                borderColor: colors.overlayBorder,
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.gpsDot,
+                {
+                  backgroundColor: isTracking
+                    ? colors.verified
+                    : colors.textSecondary,
+                },
+              ]}
             />
-          )}
-        </MapView>
-
-        {!mapReady && (
-          <View style={styles.mapLoading}>
-            <ActivityIndicator
-              size="large"
-              color="#2563EB"
-            />
-
-            <Text style={styles.mutedText}>
-              Memuat peta...
+            <Text style={[styles.gpsText, { color: colors.textBody }]}>
+              {isTracking
+                ? `GPS Aktif • Akurasi ${accuracy ? `±${Math.round(accuracy)}m` : 'baik'}`
+                : 'GPS Nonaktif • Ketuk aktifkan'}
             </Text>
-          </View>
-        )}
-      </View>
-
-      {/* LOCATION PANEL */}
-      <View style={styles.panel}>
-        <View style={styles.panelTopRow}>
-          <Text style={styles.panelTitle}>
-            Status lokasi
-          </Text>
-
-          <Text style={styles.statusText}>
-            {status === 'tracking'
-              ? 'GPS aktif'
-              : status === 'denied'
-                ? 'Izin ditolak'
-                : 'Belum aktif'}
-          </Text>
+          </Pressable>
         </View>
 
-        {location ? (
-          <Text style={styles.coordinateText}>
-            {location.latitude.toFixed(6)},{' '}
-            {location.longitude.toFixed(6)}
-            {accuracy !== null
-              ? `  •  ±${Math.round(accuracy)} m`
-              : ''}
-          </Text>
-        ) : (
-          <Text style={styles.mutedText}>
-            Aktifkan GPS untuk mendapatkan koordinat perangkat.
-          </Text>
+        {gpsError && (
+          <View style={styles.bannerWrap}>
+            <OfflineBanner
+              variant="geofence"
+              title="Kendala Lokasi GPS"
+              message={gpsError}
+            />
+          </View>
         )}
 
-        {errorMessage ? (
-          <Text style={styles.errorText}>
-            {errorMessage}
-          </Text>
-        ) : null}
+        {isOffline && (
+          <View style={styles.bannerWrap}>
+            <OfflineBanner variant="offline" />
+          </View>
+        )}
 
-        {/* GPS BUTTON */}
+        {primaryAlert && !dismissedGeofence && (
+          <View style={styles.bannerWrap}>
+            <OfflineBanner
+              variant="geofence"
+              title={primaryAlert.zone.name}
+              message={
+                primaryAlert.is_inside
+                  ? `Anda berada di dalam ${primaryAlert.zone.name}. Harap berhati-hati.`
+                  : `Anda berada ${formatDistance(primaryAlert.distance_meters)} dari ${primaryAlert.zone.name}.`
+              }
+              onDismiss={() => setDismissedGeofence(true)}
+            />
+          </View>
+        )}
+      </SafeAreaView>
+
+      <View style={styles.rightControls}>
         <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Aktifkan pelacakan lokasi"
-          onPress={startTracking}
-          style={({ pressed }) => [
-            styles.locationButton,
-            pressed && styles.buttonPressed,
+          onPress={handleToggleGps}
+          accessibilityLabel={isTracking ? 'Pusatkan GPS' : 'Aktifkan GPS'}
+          style={[
+            styles.mapControlBtn,
+            {
+              backgroundColor: isTracking
+                ? colors.brandPrimary
+                : colors.surfaceCard,
+              borderColor: isTracking ? colors.brandPrimary : colors.border,
+            },
           ]}
         >
-          <Text style={styles.locationButtonText}>
-            {status === 'tracking'
-              ? 'Perbarui layanan lokasi'
-              : 'Aktifkan lokasi'}
-          </Text>
+          <Ionicons
+            name="locate"
+            size={21}
+            color={isTracking ? colors.onBrand : colors.brandPrimary}
+          />
         </Pressable>
 
-        {/* CREATE REPORT BUTTON */}
         <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Buat laporan baru"
-          accessibilityHint="Membuka formulir pembuatan laporan warga"
-          onPress={onCreateReport}
-          style={({ pressed }) => [
-            styles.createReportButton,
-            pressed && styles.buttonPressed,
+          onPress={() => setShowZones((prev) => !prev)}
+          accessibilityLabel="Lapisan zona rawan"
+          style={[
+            styles.mapControlBtn,
+            {
+              backgroundColor: colors.surfaceCard,
+              borderColor: colors.border,
+            },
           ]}
         >
-          <Text style={styles.createReportButtonText}>
-            + Buat Laporan
-          </Text>
+          <Ionicons
+            name="layers-outline"
+            size={21}
+            color={showZones ? colors.brandPrimary : colors.textSecondary}
+          />
         </Pressable>
       </View>
 
-      {/* REPORT DETAIL */}
-      {selectedReport && (
-        <View style={styles.reportCard}>
-          <View style={styles.panelTopRow}>
-            <Text style={styles.panelTitle}>
-              {selectedReport.title}
-            </Text>
+      <Pressable
+        onPress={() => navigation.navigate('CreateReport')}
+        style={({ pressed }) => [
+          styles.fab,
+          { backgroundColor: colors.brandPrimary },
+          pressed && styles.fabPressed,
+        ]}
+      >
+        <Ionicons name="add" size={22} color={colors.onBrand} />
+        <Text style={[styles.fabText, { color: colors.onBrand }]}>Lapor</Text>
+      </Pressable>
 
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Tutup detail laporan"
-              onPress={() => selectReport(null)}
-            >
-              <Text style={styles.closeText}>
-                Tutup
-              </Text>
-            </Pressable>
-          </View>
-
-          <Text style={styles.mutedText}>
-            {selectedReport.description}
-          </Text>
-
-          <Text style={styles.distanceText}>
-            {distanceLabel
-              ? `Jarak dari lokasi Anda: ${distanceLabel}`
-              : 'Aktifkan GPS untuk menghitung jarak.'}
-          </Text>
-
-          <Text style={styles.reportMeta}>
-            ID {selectedReport.id} {' • '}
-            Status: {selectedReport.status}
-          </Text>
-        </View>
-      )}
-    </SafeAreaView>
+      <ReportDetailSheet
+        report={selectedReport}
+        distanceMeters={selectedDistance}
+        isConfirmed={
+          selectedReport ? confirmedReportIds.includes(selectedReport.id) : false
+        }
+        onClose={() => selectReport(null)}
+        onFocusMap={handleFocusMap}
+        onConfirm={handleConfirmReport}
+      />
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: {
+  container: {
     flex: 1,
-    backgroundColor: '#F7F9FC',
   },
-
-  header: {
-    paddingHorizontal: 18,
-    paddingVertical: 14,
+  map: {
+    ...StyleSheet.absoluteFill,
+  },
+  topOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    paddingHorizontal: spacing.lg,
+    gap: spacing.sm,
+  },
+  brandRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    marginTop: 4,
   },
-
-  eyebrow: {
-    color: '#2563EB',
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 1.5,
+  brandLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radii.full,
+    borderWidth: 1,
   },
-
-  heading: {
-    color: '#14213D',
-    fontSize: 21,
-    fontWeight: '800',
-    marginTop: 3,
-  },
-
-  countBadge: {
-    backgroundColor: '#E8F0FF',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 20,
-  },
-
-  countText: {
-    color: '#1D4ED8',
-    fontSize: 12,
+  brandTitle: {
+    fontSize: 15,
     fontWeight: '700',
   },
-
-  mapContainer: {
+  cityPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radii.full,
+    borderWidth: 1,
+  },
+  cityText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  searchBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    height: 48,
+    paddingHorizontal: 14,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+  },
+  searchInput: {
     flex: 1,
-    marginHorizontal: 12,
-    borderRadius: 18,
-    overflow: 'hidden',
-    minHeight: 260,
+    fontSize: 15,
   },
-
-  mapLandscape: {
-    minHeight: 180,
+  clearBtn: {
+    padding: 4,
   },
-
-  mapLoading: {
-    ...StyleSheet.absoluteFill,
-    backgroundColor: 'rgba(247,249,252,0.88)',
+  chipsRow: {
+    gap: 8,
+    paddingVertical: 2,
+  },
+  statusPills: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  gpsPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radii.full,
+    borderWidth: 1,
+  },
+  gpsDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  gpsText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  bannerWrap: {
+    marginTop: 2,
+  },
+  rightControls: {
+    position: 'absolute',
+    right: spacing.lg,
+    bottom: 92,
+    gap: 10,
+  },
+  mapControlBtn: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
+    elevation: 4,
   },
-
-  panel: {
-    backgroundColor: '#FFFFFF',
-    margin: 12,
-    padding: 15,
-    borderRadius: 16,
-    gap: 8,
-  },
-
-  panelTopRow: {
+  fab: {
+    position: 'absolute',
+    right: spacing.lg,
+    bottom: 24,
+    height: 48,
+    paddingHorizontal: 18,
+    borderRadius: radii.lg,
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 6,
+    elevation: 5,
   },
-
-  panelTitle: {
+  fabPressed: {
+    transform: [{ scale: 0.97 }],
+    opacity: 0.92,
+  },
+  fabText: {
     fontSize: 15,
-    color: '#14213D',
-    fontWeight: '800',
-    flexShrink: 1,
-  },
-
-  statusText: {
-    color: '#15803D',
-    fontSize: 12,
     fontWeight: '700',
-  },
-
-  coordinateText: {
-    color: '#334155',
-    fontSize: 12,
-  },
-
-  mutedText: {
-    color: '#64748B',
-    fontSize: 12,
-    lineHeight: 18,
-  },
-
-  errorText: {
-    color: '#B91C1C',
-    fontSize: 12,
-  },
-
-  locationButton: {
-    backgroundColor: '#2563EB',
-    borderRadius: 12,
-    paddingVertical: 13,
-    alignItems: 'center',
-    marginTop: 3,
-  },
-
-  createReportButton: {
-    backgroundColor: '#0F766E',
-    borderRadius: 12,
-    paddingVertical: 13,
-    alignItems: 'center',
-    marginTop: 5,
-  },
-
-  buttonPressed: {
-    opacity: 0.78,
-  },
-
-  locationButtonText: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '800',
-  },
-
-  createReportButtonText: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '800',
-  },
-
-  reportCard: {
-    backgroundColor: '#FFFFFF',
-    marginHorizontal: 12,
-    marginBottom: 12,
-    padding: 15,
-    borderRadius: 16,
-    gap: 8,
-    borderWidth: 1,
-    borderColor: '#DBEAFE',
-  },
-
-  closeText: {
-    color: '#2563EB',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-
-  distanceText: {
-    color: '#1D4ED8',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-
-  reportMeta: {
-    color: '#94A3B8',
-    fontSize: 10,
   },
 });

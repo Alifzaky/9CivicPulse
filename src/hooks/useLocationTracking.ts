@@ -1,112 +1,226 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import * as Location from 'expo-location';
-import type { Coordinates } from '../types';
+import type { UserCoordinates } from '../services/reportStream';
 
-type TrackingStatus = 'idle' | 'requesting' | 'tracking' | 'denied' | 'error';
+export type LocationPermissionState = 'undetermined' | 'granted' | 'denied';
 
-type LocationTrackingResult = {
-  location: Coordinates | null;
+export interface LocationTrackingResult {
+  location: UserCoordinates | null;
   accuracy: number | null;
-  status: TrackingStatus;
-  errorMessage: string | null;
-  startTracking: () => Promise<void>;
+  speed: number | null;
+  distanceInterval: number;
+  isTracking: boolean;
+  isGpsEnabled: boolean | null;
+  permissionStatus: LocationPermissionState;
+  error: string | null;
+  startTracking: () => Promise<boolean>;
   stopTracking: () => void;
-};
+  refreshOnce: () => Promise<UserCoordinates | null>;
+}
 
-// Adaptif: lebih rapat saat berjalan pelan, lebih renggang saat bergerak cepat.
-// Mengurangi update yang tidak diperlukan dan beban pemrosesan.
-function getAdaptiveDistanceInterval(speedMetersPerSecond: number): number {
-  if (speedMetersPerSecond > 4) return 15;
-  if (speedMetersPerSecond > 1) return 10;
-  return 5;
+/**
+ * Menghitung distanceInterval adaptif sesuai kontrak Week 9:
+ * - 5m untuk kecepatan <= 1 m/s
+ * - 10m untuk kecepatan > 1..4 m/s
+ * - 15m untuk kecepatan > 4 m/s
+ */
+export function getAdaptiveDistanceInterval(speedMetersPerSec: number | null): number {
+  const speed = speedMetersPerSec ?? 0;
+  if (speed <= 1) return 5;
+  if (speed <= 4) return 10;
+  return 15;
 }
 
 export function useLocationTracking(): LocationTrackingResult {
-  const [location, setLocation] = useState<Coordinates | null>(null);
+  const [location, setLocation] = useState<UserCoordinates | null>(null);
   const [accuracy, setAccuracy] = useState<number | null>(null);
-  const [status, setStatus] = useState<TrackingStatus>('idle');
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [distanceInterval, setDistanceInterval] = useState(10);
-  const [trackingEnabled, setTrackingEnabled] = useState(false);
+  const [speed, setSpeed] = useState<number | null>(null);
+  const [distanceInterval, setDistanceInterval] = useState<number>(5);
+  const [isTracking, setIsTracking] = useState(false);
+  const [isGpsEnabled, setIsGpsEnabled] = useState<boolean | null>(null);
+  const [permissionStatus, setPermissionStatus] =
+    useState<LocationPermissionState>('undetermined');
+  const [error, setError] = useState<string | null>(null);
 
-  const startTracking = useCallback(async () => {
-    try {
-      setStatus('requesting');
-      setErrorMessage(null);
+  const subscriptionRef = useRef<Location.LocationSubscription | null>(null);
+  const intervalRef = useRef<number>(5);
+  const mountedRef = useRef(true);
 
-      const servicesEnabled = await Location.hasServicesEnabledAsync();
-      if (!servicesEnabled) {
-        setStatus('error');
-        setErrorMessage('Layanan lokasi perangkat sedang tidak aktif.');
-        return;
-      }
-
-      const permission = await Location.requestForegroundPermissionsAsync();
-      if (!permission.granted) {
-        setStatus('denied');
-        setErrorMessage('Izin lokasi ditolak. Aktifkan izin lokasi untuk memakai peta.');
-        return;
-      }
-
-      setTrackingEnabled(true);
-    } catch (error) {
-      setStatus('error');
-      setErrorMessage(error instanceof Error ? error.message : 'Gagal mengaktifkan GPS.');
+  const cleanupSubscription = useCallback(() => {
+    if (subscriptionRef.current) {
+      subscriptionRef.current.remove();
+      subscriptionRef.current = null;
     }
   }, []);
 
   const stopTracking = useCallback(() => {
-    setTrackingEnabled(false);
-    setStatus('idle');
+    cleanupSubscription();
+    if (mountedRef.current) {
+      setIsTracking(false);
+    }
+  }, [cleanupSubscription]);
+
+  const startWatchWithInterval = useCallback(
+    async (nextInterval: number) => {
+      cleanupSubscription();
+      intervalRef.current = nextInterval;
+      if (mountedRef.current) {
+        setDistanceInterval(nextInterval);
+      }
+
+      const sub = await Location.watchPositionAsync(
+        {
+          accuracy: Location.Accuracy.High,
+          distanceInterval: nextInterval,
+          timeInterval: 3000,
+        },
+        (pos) => {
+          if (!mountedRef.current) return;
+          const nextCoords: UserCoordinates = {
+            latitude: pos.coords.latitude,
+            longitude: pos.coords.longitude,
+          };
+          const currentSpeed =
+            typeof pos.coords.speed === 'number' && pos.coords.speed >= 0
+              ? pos.coords.speed
+              : 0;
+          setLocation(nextCoords);
+          setAccuracy(pos.coords.accuracy ?? null);
+          setSpeed(currentSpeed);
+          setError(null);
+
+          const adaptive = getAdaptiveDistanceInterval(currentSpeed);
+          if (adaptive !== intervalRef.current) {
+            void startWatchWithInterval(adaptive).catch(() => {
+              // Abaikan jika gagal memperbarui interval saat transisi
+            });
+          }
+        }
+      );
+
+      if (!mountedRef.current) {
+        sub.remove();
+        return;
+      }
+      subscriptionRef.current = sub;
+    },
+    [cleanupSubscription]
+  );
+
+  const verifyPermissionAndService = useCallback(async (): Promise<boolean> => {
+    const servicesEnabled = await Location.hasServicesEnabledAsync();
+    if (mountedRef.current) {
+      setIsGpsEnabled(servicesEnabled);
+    }
+    if (!servicesEnabled) {
+      if (mountedRef.current) {
+        setError('Layanan GPS perangkat nonaktif. Aktifkan GPS untuk melacak lokasi.');
+      }
+      return false;
+    }
+
+    const { status } = await Location.requestForegroundPermissionsAsync();
+    if (mountedRef.current) {
+      setPermissionStatus(status === 'granted' ? 'granted' : 'denied');
+    }
+
+    if (status !== 'granted') {
+      if (mountedRef.current) {
+        setError('Izin lokasi ditolak. Aktifkan izin lokasi di pengaturan perangkat.');
+      }
+      return false;
+    }
+
+    return true;
   }, []);
 
-  useEffect(() => {
-    if (!trackingEnabled) return;
-
-    let isActive = true;
-    let subscription: Location.LocationSubscription | null = null;
-
-    const subscribe = async () => {
-      try {
-        subscription = await Location.watchPositionAsync(
-          {
-            accuracy: Location.Accuracy.Balanced,
-            distanceInterval,
-            timeInterval: 3000,
-            mayShowUserSettingsDialog: true,
-          },
-          (position) => {
-            if (!isActive) return;
-
-            setLocation({
-              latitude: position.coords.latitude,
-              longitude: position.coords.longitude,
-            });
-            setAccuracy(position.coords.accuracy ?? null);
-
-            const nextInterval = getAdaptiveDistanceInterval(
-              Math.max(0, position.coords.speed ?? 0),
-            );
-            setDistanceInterval((current) =>
-              current === nextInterval ? current : nextInterval,
-            );
-            setStatus('tracking');
-          },
-        );
-      } catch (error) {
-        if (!isActive) return;
-        setStatus('error');
-        setErrorMessage(error instanceof Error ? error.message : 'Gagal membaca lokasi GPS.');
+  const startTracking = useCallback(async (): Promise<boolean> => {
+    try {
+      setError(null);
+      const ok = await verifyPermissionAndService();
+      if (!ok) {
+        return false;
       }
-    };
 
-    void subscribe();
+      const initial = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.Balanced,
+      });
+      if (mountedRef.current) {
+        setLocation({
+          latitude: initial.coords.latitude,
+          longitude: initial.coords.longitude,
+        });
+        setAccuracy(initial.coords.accuracy ?? null);
+        setSpeed(initial.coords.speed ?? 0);
+        setIsTracking(true);
+      }
 
+      const initialInterval = getAdaptiveDistanceInterval(initial.coords.speed ?? 0);
+      await startWatchWithInterval(initialInterval);
+      return true;
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(
+          err instanceof Error
+            ? `Gagal memulai pelacakan GPS: ${err.message}`
+            : 'Gagal mengakses GPS perangkat.'
+        );
+        setIsTracking(false);
+      }
+      return false;
+    }
+  }, [startWatchWithInterval, verifyPermissionAndService]);
+
+  const refreshOnce = useCallback(async (): Promise<UserCoordinates | null> => {
+    try {
+      setError(null);
+      const ok = await verifyPermissionAndService();
+      if (!ok) return null;
+
+      const pos = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.High,
+      });
+      const coords: UserCoordinates = {
+        latitude: pos.coords.latitude,
+        longitude: pos.coords.longitude,
+      };
+      if (mountedRef.current) {
+        setLocation(coords);
+        setAccuracy(pos.coords.accuracy ?? null);
+        setSpeed(pos.coords.speed ?? 0);
+      }
+      return coords;
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(
+          err instanceof Error
+            ? `Gagal membaca posisi GPS: ${err.message}`
+            : 'Gagal mendapatkan koordinat GPS.'
+        );
+      }
+      return null;
+    }
+  }, [verifyPermissionAndService]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      isActive = false;
-      subscription?.remove();
+      mountedRef.current = false;
+      cleanupSubscription();
     };
-  }, [trackingEnabled, distanceInterval]);
+  }, [cleanupSubscription]);
 
-  return { location, accuracy, status, errorMessage, startTracking, stopTracking };
+  return {
+    location,
+    accuracy,
+    speed,
+    distanceInterval,
+    isTracking,
+    isGpsEnabled,
+    permissionStatus,
+    error,
+    startTracking,
+    stopTracking,
+    refreshOnce,
+  };
 }

@@ -1,490 +1,738 @@
-
-import React, {
-  memo,
-  useState,
-  useMemo,
-  useCallback,
-} from 'react';
-
+import React, { useCallback, useState } from 'react';
 import {
-  View,
-  Text,
-  TextInput,
+  ActivityIndicator,
+  Alert,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
+  Text,
+  TextInput,
+  View,
 } from 'react-native';
-
 import { SafeAreaView } from 'react-native-safe-area-context';
-
-import OfflineStatusBanner from '../components/OfflineStatusBanner';
-import PermissionDisclosure from '../components/PermissionDisclosure';
-import MediaAttachmentCard from '../components/MediaAttachmentCard';
-
-type ReportCategory =
-  | 'Jalan Rusak'
-  | 'Banjir'
-  | 'Lampu Jalan'
-  | 'Fasilitas Umum';
-
-export interface ReportDraftPayload {
-  title: string;
-  description: string;
-  category: ReportCategory;
-  photoUri: string | null;
-}
-
-interface CreateReportScreenProps {
-  onBack: () => void;
-
-  isOnline: boolean;
-  pendingCount: number;
-
-  photoUri: string | null;
-
-  cameraPermissionGranted: boolean;
-  locationPermissionGranted: boolean;
-
-  onSaveDraft: (draft: ReportDraftPayload) => Promise<void>;
-
-  onAddPhoto: () => void;
-  onRemovePhoto: () => void;
-
-  onRequestCameraPermission: () => void;
-  onRequestLocationPermission: () => void;
-}
+import { useNavigation } from '@react-navigation/native';
+import { Ionicons } from '@expo/vector-icons';
+import {
+  WatermarkCameraView,
+  type CapturedWatermarkedPhoto,
+} from '../components/WatermarkCameraView';
+import { DEFAULT_MALANG_CENTER } from '../data/mockReports';
+import { useAppTheme } from '../hooks/useAppTheme';
+import { useLocationTracking } from '../hooks/useLocationTracking';
+import { submitReportToServer } from '../services/reportService';
+import { supabase } from '../services/supabase';
+import {
+  saveOfflineQueue,
+  saveVaultPhotosMetadata,
+} from '../services/vaultStorage';
+import { useAuthStore } from '../store/useAuthStore';
+import { useReportStore } from '../store/useReportStore';
+import { useVaultStore } from '../store/useVaultStore';
+import { radii, spacing } from '../theme/tokens';
+import type {
+  CreateReportInput,
+  Report,
+  ReportCategory,
+  ReportSeverity,
+} from '../types/report';
+import type { OfflineQueueItem, VaultPhotoItem } from '../types/vault';
+import { formatCoordinates, formatIndonesianTimestamp } from '../utils/watermark';
 
 const CATEGORIES: ReportCategory[] = [
-  'Jalan Rusak',
-  'Banjir',
-  'Lampu Jalan',
-  'Fasilitas Umum',
+  'jalan_rusak',
+  'lampu_jalan',
+  'banjir',
+  'fasilitas_umum',
 ];
 
-const CreateReportScreen = memo(
-  ({
-    onBack,
-    isOnline,
-    pendingCount,
-    photoUri,
-    cameraPermissionGranted,
-    locationPermissionGranted,
-    onSaveDraft,
-    onAddPhoto,
-    onRemovePhoto,
-    onRequestCameraPermission,
-    onRequestLocationPermission,
-  }: CreateReportScreenProps) => {
-    const [title, setTitle] = useState('');
-    const [description, setDescription] = useState('');
+const SEVERITIES: ReportSeverity[] = ['rendah', 'sedang', 'tinggi', 'kritis'];
 
-    const [category, setCategory] =
-      useState<ReportCategory>('Jalan Rusak');
+export function CreateReportScreen() {
+  const { colors, categoryMeta, severityMeta } = useAppTheme();
+  const navigation = useNavigation();
+  const { location, accuracy, refreshOnce, error: gpsError } =
+    useLocationTracking();
 
-    const [isSaving, setIsSaving] = useState(false);
-    const [saveStatus, setSaveStatus] = useState('');
+  const [category, setCategory] = useState<ReportCategory>('jalan_rusak');
+  const [severity, setSeverity] = useState<ReportSeverity>('sedang');
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [address, setAddress] = useState('Kota Malang, Jawa Timur');
+  const [capturedPhoto, setCapturedPhoto] =
+    useState<CapturedWatermarkedPhoto | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
-    // Validasi formulir.
-    const canSave = useMemo(() => {
-      return (
-        title.trim().length >= 5 &&
-        description.trim().length >= 10 &&
-        !isSaving
-      );
-    }, [title, description, isSaving]);
+  const user = useAuthStore((s) => s.user);
+  const isOffline = useReportStore((s) => s.isOffline);
+  const addReport = useReportStore((s) => s.addReport);
+  const addPhoto = useVaultStore((s) => s.addPhoto);
+  const enqueueReport = useVaultStore((s) => s.enqueueReport);
 
-    // Simpan draft.
-    const handleSaveDraft = useCallback(async () => {
-      if (!canSave) return;
+  const currentLat = location?.latitude ?? DEFAULT_MALANG_CENTER.latitude;
+  const currentLng = location?.longitude ?? DEFAULT_MALANG_CENTER.longitude;
 
-      setIsSaving(true);
-      setSaveStatus('');
+  const handlePhotoCaptured = useCallback((photo: CapturedWatermarkedPhoto) => {
+    setCapturedPhoto(photo);
+  }, []);
 
-      const payload: ReportDraftPayload = {
-        title: title.trim(),
-        description: description.trim(),
-        category,
-        photoUri,
+  const handleSave = async (asDraft: boolean) => {
+    const trimmedTitle = title.trim();
+    const trimmedDesc = description.trim();
+    if (!asDraft && (!trimmedTitle || !trimmedDesc)) {
+      setFormError('Mohon isi judul laporan dan deskripsi kondisi terlebih dahulu.');
+      return;
+    }
+
+    setSubmitting(true);
+    setFormError(null);
+
+    const clientLocalId = `CP-${Date.now().toString(36).toUpperCase()}`;
+    const nowIso = new Date().toISOString();
+    const coordsLabel = formatCoordinates(currentLat, currentLng);
+
+    let vaultPhoto: VaultPhotoItem | undefined;
+    if (capturedPhoto) {
+      vaultPhoto = {
+        id: clientLocalId,
+        filename: capturedPhoto.filename,
+        local_uri: capturedPhoto.localUri,
+        coords: capturedPhoto.coords,
+        accuracy_meters: capturedPhoto.accuracyMeters,
+        timestamp: formatIndonesianTimestamp(capturedPhoto.timestampIso),
+        size_bytes: capturedPhoto.sizeBytes,
+        size_mb: capturedPhoto.sizeMb,
+        synced: false,
+        report_id: clientLocalId,
       };
+      addPhoto(vaultPhoto);
+      saveVaultPhotosMetadata(useVaultStore.getState().photos);
+    }
 
-      try {
-        await onSaveDraft(payload);
-
-        setSaveStatus('Draft berhasil disimpan.');
-
-        setTitle('');
-        setDescription('');
-        setCategory('Jalan Rusak');
-      } catch (error) {
-        console.error('Save draft error:', error);
-
-        setSaveStatus(
-          'Draft gagal disimpan. Silakan coba kembali.',
-        );
-      } finally {
-        setIsSaving(false);
-      }
-    }, [
-      canSave,
-      title,
-      description,
+    const input: CreateReportInput = {
+      title: trimmedTitle || 'Draf tanpa judul',
+      description: trimmedDesc || 'Draf laporan tersimpan di Vault.',
       category,
-      photoUri,
-      onSaveDraft,
-    ]);
+      severity,
+      latitude: currentLat,
+      longitude: currentLng,
+      address: address.trim() || 'Kota Malang, Jawa Timur',
+      local_photo_uri: capturedPhoto?.localUri ?? null,
+      watermarked_coords: coordsLabel,
+      is_draft: asDraft,
+    };
 
-    // Input handlers.
-    const handleTitleChange = useCallback(
-      (value: string) => {
-        setTitle(value);
-      },
-      [],
+    const canSendToServer =
+      !asDraft && !isOffline && Boolean(supabase) && Boolean(user) && !user?.is_demo;
+
+    if (canSendToServer && user) {
+      try {
+        const synced = await submitReportToServer(
+          input,
+          clientLocalId,
+          user.id,
+          capturedPhoto?.filename
+        );
+        addReport(synced);
+        if (vaultPhoto) {
+          useVaultStore.getState().markPhotoSynced(vaultPhoto.id, synced.photo_url);
+          saveVaultPhotosMetadata(useVaultStore.getState().photos);
+        }
+        setSubmitting(false);
+        navigation.goBack();
+        return;
+      } catch {
+        // Jatuh ke antrean offline Vault jika pengiriman gagal
+      }
+    }
+
+    const localReport: Report = {
+      id: clientLocalId,
+      client_local_id: clientLocalId,
+      ...input,
+      status: 'offline',
+      confirmations_count: 0,
+      user_id: user?.id ?? null,
+      created_at: nowIso,
+      is_synced: false,
+      is_draft: asDraft,
+    };
+
+    addReport(localReport);
+
+    const queueItem: OfflineQueueItem = {
+      client_local_id: clientLocalId,
+      payload: input,
+      photo_item: vaultPhoto,
+      created_at: nowIso,
+      retry_count: 0,
+      status: 'pending',
+    };
+    enqueueReport(queueItem);
+    saveOfflineQueue(useVaultStore.getState().queue);
+
+    setSubmitting(false);
+    Alert.alert(
+      asDraft ? 'Disimpan ke Vault' : 'Disimpan ke Antrean Offline',
+      asDraft
+        ? 'Draf laporan tersimpan aman di Vault lokal.'
+        : 'Laporan disimpan di Vault dan akan disinkronkan otomatis saat koneksi & akun tersedia.',
+      [{ text: 'OK', onPress: () => navigation.goBack() }]
     );
+  };
 
-    const handleDescriptionChange = useCallback(
-      (value: string) => {
-        setDescription(value);
-      },
-      [],
-    );
+  return (
+    <SafeAreaView
+      style={[styles.safeArea, { backgroundColor: colors.backgroundPrimary }]}
+    >
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
+        <View
+          style={[
+            styles.header,
+            {
+              borderBottomColor: colors.border,
+              backgroundColor: colors.headerBg,
+            },
+          ]}
+        >
+          <Pressable
+            onPress={() => navigation.goBack()}
+            accessibilityLabel="Kembali"
+            style={[
+              styles.backBtn,
+              {
+                backgroundColor: colors.surfaceCard,
+                borderColor: colors.border,
+              },
+            ]}
+          >
+            <Ionicons name="arrow-back" size={20} color={colors.textPrimary} />
+          </Pressable>
+          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
+            Buat Laporan Baru
+          </Text>
+          <View
+            style={[
+              styles.draftBadge,
+              {
+                backgroundColor: colors.pendingBg,
+                borderColor: 'rgba(245, 158, 11, 0.35)',
+              },
+            ]}
+          >
+            <View
+              style={[styles.draftDot, { backgroundColor: colors.pending }]}
+            />
+            <Text style={[styles.draftText, { color: colors.pendingText }]}>
+              Draf
+            </Text>
+          </View>
+        </View>
 
-    const handleCategoryChange = useCallback(
-      (value: ReportCategory) => {
-        setCategory(value);
-      },
-      [],
-    );
-
-    return (
-      <SafeAreaView style={styles.safeArea}>
         <ScrollView
-          contentContainerStyle={styles.content}
+          contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          {/* HEADER */}
-          <View style={styles.topBar}>
-            <Pressable
-              onPress={onBack}
-              accessibilityRole="button"
-              accessibilityLabel="Kembali ke peta laporan"
-              style={({ pressed }) => [
-                styles.backButton,
-                pressed && styles.buttonPressed,
-              ]}
-            >
-              <Text style={styles.backButtonText}>
-                ‹ Kembali
-              </Text>
-            </Pressable>
+          <WatermarkCameraView
+            latitude={currentLat}
+            longitude={currentLng}
+            accuracyMeters={accuracy}
+            photoUri={capturedPhoto?.localUri ?? null}
+            onPhotoCaptured={handlePhotoCaptured}
+            onPhotoRemoved={() => setCapturedPhoto(null)}
+          />
 
-            <Text style={styles.heading}>
-              Buat Laporan
+          <View style={styles.section}>
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
+              Kategori Laporan
             </Text>
+            <View style={styles.categoryGrid}>
+              {CATEGORIES.map((cat) => {
+                const meta = categoryMeta[cat];
+                const selected = category === cat;
+                return (
+                  <Pressable
+                    key={cat}
+                    onPress={() => setCategory(cat)}
+                    style={[
+                      styles.categoryCard,
+                      {
+                        borderColor: colors.border,
+                        backgroundColor: colors.surfaceCard,
+                      },
+                      selected && {
+                        borderColor: meta.color,
+                        backgroundColor: `${meta.color}1A`,
+                      },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.catDot,
+                        { backgroundColor: meta.color },
+                      ]}
+                    />
+                    <Text
+                      style={[styles.catLabel, { color: colors.textPrimary }]}
+                      numberOfLines={1}
+                    >
+                      {meta.shortLabel}
+                    </Text>
+                    {selected && (
+                      <Ionicons name="checkmark" size={16} color={meta.color} />
+                    )}
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
 
-          <Text style={styles.subtitle}>
-            Laporkan kerusakan fasilitas publik
-            untuk membantu menciptakan lingkungan
-            yang lebih aman.
-          </Text>
+          <View style={styles.section}>
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
+              Tingkat Keparahan
+            </Text>
+            <View style={styles.severityRow}>
+              {SEVERITIES.map((sev) => {
+                const meta = severityMeta[sev];
+                const selected = severity === sev;
+                return (
+                  <Pressable
+                    key={sev}
+                    onPress={() => setSeverity(sev)}
+                    style={[
+                      styles.severityPill,
+                      {
+                        borderColor: colors.border,
+                        backgroundColor: colors.surfaceCard,
+                      },
+                      selected && {
+                        borderColor: meta.color,
+                        backgroundColor: `${meta.color}20`,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.severityText,
+                        { color: selected ? meta.color : colors.textBody },
+                      ]}
+                    >
+                      {meta.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
 
-          {/* OFFLINE STATUS */}
-          <OfflineStatusBanner
-            isOnline={isOnline}
-            pendingCount={pendingCount}
-          />
+          <View style={styles.section}>
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
+              Judul Laporan
+            </Text>
+            <TextInput
+              value={title}
+              onChangeText={(val) => {
+                setTitle(val);
+                setFormError(null);
+              }}
+              maxLength={75}
+              placeholder="Contoh: Jalan berlubang di persimpangan"
+              placeholderTextColor={colors.textSecondary}
+              style={[
+                styles.input,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: colors.surfaceCard,
+                  color: colors.textPrimary,
+                },
+              ]}
+            />
+          </View>
 
-          {/* REPORT INFORMATION */}
-          <Text style={styles.sectionTitle}>
-            Informasi Laporan
-          </Text>
+          <View style={styles.section}>
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
+              Alamat / Patokan Lokasi
+            </Text>
+            <TextInput
+              value={address}
+              onChangeText={setAddress}
+              maxLength={120}
+              placeholder="Jl. Soekarno-Hatta, Kota Malang"
+              placeholderTextColor={colors.textSecondary}
+              style={[
+                styles.input,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: colors.surfaceCard,
+                  color: colors.textPrimary,
+                },
+              ]}
+            />
+          </View>
 
-          <Text style={styles.label}>
-            Judul Laporan
-          </Text>
+          <View style={styles.section}>
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
+              Deskripsi Kondisi
+            </Text>
+            <TextInput
+              value={description}
+              onChangeText={(val) => {
+                setDescription(val);
+                setFormError(null);
+              }}
+              maxLength={750}
+              multiline
+              numberOfLines={3}
+              placeholder="Ceritakan kondisi yang Anda temukan..."
+              placeholderTextColor={colors.textSecondary}
+              style={[
+                styles.input,
+                styles.textArea,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: colors.surfaceCard,
+                  color: colors.textPrimary,
+                },
+              ]}
+            />
+          </View>
 
-          <TextInput
-            style={styles.input}
-            placeholder="Contoh: Jalan berlubang"
-            placeholderTextColor="#8294A9"
-            value={title}
-            onChangeText={handleTitleChange}
-            maxLength={80}
-            accessibilityLabel="Judul laporan"
-            accessibilityHint="Masukkan judul kerusakan fasilitas publik"
-          />
-
-          <Text style={styles.label}>
-            Kategori Kerusakan
-          </Text>
-
-          <View style={styles.categoryContainer}>
-            {CATEGORIES.map((item) => {
-              const selected = category === item;
-
-              return (
-                <Pressable
-                  key={item}
-                  onPress={() => handleCategoryChange(item)}
-                  style={({ pressed }) => [
-                    styles.categoryButton,
-                    selected && styles.categorySelected,
-                    pressed && styles.buttonPressed,
+          <View
+            style={[
+              styles.gpsCard,
+              {
+                borderColor: colors.border,
+                backgroundColor: colors.surfaceCard,
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.gpsIconBox,
+                {
+                  backgroundColor: colors.brandSoft,
+                  borderColor: colors.brandBorder,
+                },
+              ]}
+            >
+              <Ionicons name="location" size={22} color={colors.brandPrimary} />
+            </View>
+            <View style={styles.gpsInfo}>
+              <View style={styles.gpsHeader}>
+                <Text style={[styles.gpsTitle, { color: colors.textPrimary }]}>
+                  Lokasi GPS
+                </Text>
+                <View
+                  style={[
+                    styles.accuracyPill,
+                    { backgroundColor: colors.verifiedBg },
                   ]}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected }}
-                  accessibilityLabel={`Kategori ${item}`}
                 >
                   <Text
                     style={[
-                      styles.categoryText,
-                      selected && styles.categoryTextSelected,
+                      styles.accuracyText,
+                      { color: colors.verifiedText },
                     ]}
                   >
-                    {item}
+                    {accuracy ? `±${Math.round(accuracy)} m` : 'Default Malang'}
                   </Text>
-                </Pressable>
-              );
-            })}
+                </View>
+              </View>
+              <Text style={[styles.gpsCoords, { color: colors.textBody }]}>
+                {formatCoordinates(currentLat, currentLng)}
+              </Text>
+              <Pressable
+                onPress={() => void refreshOnce()}
+                style={styles.refreshGpsBtn}
+              >
+                <Ionicons name="locate" size={15} color={colors.brandPrimary} />
+                <Text
+                  style={[
+                    styles.refreshGpsText,
+                    { color: colors.brandPrimary },
+                  ]}
+                >
+                  Perbarui Titik GPS
+                </Text>
+              </Pressable>
+              {gpsError && (
+                <Text style={[styles.errorText, { color: colors.dangerText }]}>
+                  {gpsError}
+                </Text>
+              )}
+            </View>
           </View>
 
-          <Text style={styles.label}>
-            Deskripsi
-          </Text>
-
-          <TextInput
-            style={[
-              styles.input,
-              styles.textArea,
-            ]}
-            placeholder="Jelaskan kondisi kerusakan dan lokasi kejadian..."
-            placeholderTextColor="#8294A9"
-            value={description}
-            onChangeText={handleDescriptionChange}
-            multiline
-            textAlignVertical="top"
-            maxLength={500}
-            accessibilityLabel="Deskripsi laporan"
-            accessibilityHint="Jelaskan detail kerusakan fasilitas publik"
-          />
-
-          {/* MEDIA ATTACHMENT */}
-          <MediaAttachmentCard
-            photoUri={photoUri}
-            onAddPhoto={onAddPhoto}
-            onRemovePhoto={onRemovePhoto}
-          />
-
-          {/* PERMISSION SETTINGS */}
-          <Text style={styles.sectionTitle}>
-            Pengaturan Izin
-          </Text>
-
-          <PermissionDisclosure
-            type="camera"
-            granted={cameraPermissionGranted}
-            onRequest={onRequestCameraPermission}
-          />
-
-          <PermissionDisclosure
-            type="location"
-            granted={locationPermissionGranted}
-            onRequest={onRequestLocationPermission}
-          />
-
-          <Text style={styles.helper}>
-            Pastikan izin yang dibutuhkan telah diberikan
-            sebelum menggunakan fitur pengambilan foto
-            dan lokasi.
-          </Text>
-
-          {/* SAVE DRAFT BUTTON */}
-          <Pressable
-            onPress={handleSaveDraft}
-            disabled={!canSave}
-            style={({ pressed }) => [
-              styles.saveButton,
-              !canSave && styles.saveDisabled,
-              pressed && canSave && styles.buttonPressed,
-            ]}
-            accessibilityRole="button"
-            accessibilityState={{
-              disabled: !canSave,
-              busy: isSaving,
-            }}
-            accessibilityLabel="Simpan draft laporan"
-          >
-            <Text style={styles.saveButtonText}>
-              {isSaving ? 'Menyimpan...' : 'Simpan Draft'}
-            </Text>
-          </Pressable>
-
-          {/* SAVE STATUS */}
-          {saveStatus !== '' && (
-            <Text
-              style={styles.saveStatus}
-              accessibilityRole="alert"
-            >
-              {saveStatus}
+          {formError && (
+            <Text style={[styles.errorText, { color: colors.dangerText }]}>
+              {formError}
             </Text>
           )}
         </ScrollView>
-      </SafeAreaView>
-    );
-  },
-);
 
-CreateReportScreen.displayName = 'CreateReportScreen';
+        <View
+          style={[
+            styles.footer,
+            {
+              borderTopColor: colors.border,
+              backgroundColor: colors.headerBg,
+            },
+          ]}
+        >
+          <Pressable
+            onPress={() => void handleSave(true)}
+            disabled={submitting}
+            style={[
+              styles.vaultBtn,
+              {
+                borderColor: colors.brandBorder,
+                backgroundColor: colors.surfaceCard,
+              },
+            ]}
+          >
+            <Ionicons
+              name="archive-outline"
+              size={17}
+              color={colors.brandPrimary}
+            />
+            <Text
+              style={[styles.vaultBtnText, { color: colors.brandPrimary }]}
+            >
+              Simpan Vault
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => void handleSave(false)}
+            disabled={submitting}
+            style={[
+              styles.submitBtn,
+              { backgroundColor: colors.brandPrimary },
+            ]}
+          >
+            {submitting ? (
+              <ActivityIndicator color={colors.onBrand} />
+            ) : (
+              <>
+                <Ionicons name="send" size={16} color={colors.onBrand} />
+                <Text
+                  style={[styles.submitBtnText, { color: colors.onBrand }]}
+                >
+                  Kirim Laporan
+                </Text>
+              </>
+            )}
+          </Pressable>
+        </View>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
+  );
+}
 
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#071426',
   },
-
-  content: {
-    padding: 20,
-    paddingBottom: 40,
+  flex: {
+    flex: 1,
   },
-
-  topBar: {
-    marginBottom: 10,
-    gap: 12,
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: 1,
   },
-
-  backButton: {
-    alignSelf: 'flex-start',
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    backgroundColor: '#142640',
-    borderRadius: 9,
-    minHeight: 40,
+  backBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    alignItems: 'center',
     justifyContent: 'center',
   },
-
-  backButtonText: {
-    color: '#43D0E2',
-    fontSize: 13,
+  headerTitle: {
+    flex: 1,
+    fontSize: 19,
     fontWeight: '700',
   },
-
-  heading: {
-    color: '#FFFFFF',
-    fontSize: 27,
-    fontWeight: '800',
-  },
-
-  subtitle: {
-    color: '#9FB2C9',
-    fontSize: 13,
-    lineHeight: 21,
-    marginTop: 8,
-    marginBottom: 20,
-  },
-
-  sectionTitle: {
-    color: '#43D0E2',
-    fontSize: 17,
-    fontWeight: '700',
-    marginBottom: 14,
-    marginTop: 10,
-  },
-
-  label: {
-    color: '#EAF2FC',
-    fontSize: 13,
-    fontWeight: '600',
-    marginBottom: 8,
-    marginTop: 14,
-  },
-
-  input: {
-    backgroundColor: '#142640',
+  draftBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radii.full,
     borderWidth: 1,
-    borderColor: '#294563',
-    borderRadius: 12,
-    padding: 14,
-    color: '#FFFFFF',
+  },
+  draftDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  draftText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  scrollContent: {
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  section: {
+    gap: 6,
+  },
+  label: {
     fontSize: 14,
-    minHeight: 48,
+    fontWeight: '600',
   },
-
-  textArea: {
-    height: 120,
-    paddingTop: 14,
-  },
-
-  categoryContainer: {
+  categoryGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 9,
+    gap: 8,
   },
-
-  categoryButton: {
-    backgroundColor: '#142640',
-    borderWidth: 1,
-    borderColor: '#294563',
-    paddingHorizontal: 13,
-    paddingVertical: 11,
-    borderRadius: 10,
+  categoryCard: {
+    width: '48.5%',
     minHeight: 44,
-    justifyContent: 'center',
-  },
-
-  categorySelected: {
-    backgroundColor: '#12485A',
-    borderColor: '#42D0E2',
-  },
-
-  categoryText: {
-    color: '#B9C9DC',
-    fontSize: 12,
-  },
-
-  categoryTextSelected: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-  },
-
-  helper: {
-    color: '#93A8BF',
-    fontSize: 12,
-    lineHeight: 19,
-    marginVertical: 12,
-  },
-
-  saveButton: {
-    backgroundColor: '#168FC7',
-    padding: 16,
-    borderRadius: 12,
+    flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 52,
+    gap: 8,
+    paddingHorizontal: 12,
+    borderRadius: radii.md,
+    borderWidth: 1,
+  },
+  catDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  catLabel: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  severityRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  severityPill: {
+    flex: 1,
+    minHeight: 40,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    alignItems: 'center',
     justifyContent: 'center',
-    marginTop: 10,
   },
-
-  saveDisabled: {
-    backgroundColor: '#40566C',
-    opacity: 0.65,
+  severityText: {
+    fontSize: 13,
+    fontWeight: '600',
   },
-
-  buttonPressed: {
-    opacity: 0.75,
-  },
-
-  saveButtonText: {
-    color: '#FFFFFF',
+  input: {
+    minHeight: 46,
+    paddingHorizontal: 12,
+    borderRadius: radii.md,
+    borderWidth: 1,
     fontSize: 15,
-    fontWeight: '800',
   },
-
-  saveStatus: {
-    color: '#42D0AE',
-    textAlign: 'center',
-    marginTop: 14,
+  textArea: {
+    minHeight: 86,
+    paddingTop: 10,
+    textAlignVertical: 'top',
+  },
+  gpsCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    padding: spacing.md,
+    borderRadius: radii.md,
+    borderWidth: 1,
+  },
+  gpsIconBox: {
+    width: 48,
+    height: 48,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gpsInfo: {
+    flex: 1,
+    gap: 3,
+  },
+  gpsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  gpsTitle: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  accuracyPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: 'rgba(34, 197, 94, 0.35)',
+  },
+  accuracyText: {
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  gpsCoords: {
     fontSize: 13,
   },
+  refreshGpsBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingTop: 4,
+  },
+  refreshGpsText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  errorText: {
+    fontSize: 12,
+  },
+  footer: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderTopWidth: 1,
+  },
+  vaultBtn: {
+    flex: 1,
+    minHeight: 46,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  vaultBtnText: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  submitBtn: {
+    flex: 1.25,
+    minHeight: 46,
+    borderRadius: radii.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  submitBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
 });
-
-export default CreateReportScreen;
